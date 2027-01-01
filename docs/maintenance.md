@@ -55,6 +55,8 @@ If the supervisor can no longer verify a selected LAN, all selected IPv4 network
 
 If setup reports a DNS deny policy, check the indicated interface, protocol and rule in the gateway firewall. Both port 53 and the configured AdGuard port matter. Leave Device Guard enabled. A restored selection means the previous networks are still in use.
 
+On an Internal LAN, the IPv4 check can recognize a UniFi source network group belonging entirely to another subnet. It checks the IPv4 networks in the group and excludes the live source group from the DNS redirect. A separate native DNS allowance is still required. If the group overlaps the selected clients or cannot be verified, keep the isolation policies in place and review the reported rule. A port group alone never authorizes filtering.
+
 The gateway menu shows the network, interface, firewall zone and DHCP name when available. Networks named **Device Guard** start unchecked during setup. A name never grants access. The editor keeps your selections and hides unused networks that UniFi no longer lists.
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
