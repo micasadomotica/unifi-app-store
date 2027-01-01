@@ -78,6 +78,14 @@ def prepare(stack,ns,row,raw):
     # An unrelated Internal-zone block must remain ahead of the grant.
     lan.ip6t('filter','-A',row['zone'],'-p','tcp','--dport','443','-j','DROP')
     lan.ip6t('filter','-A',row['zone'],'-j','ACCEPT')
+    # Reproduce Network's per-WAN DNS rules in this disposable namespace.
+    # A second routing mark has no REDIRECT and must stay on native DNS.
+    lan.ip6t('nat','-N','UBIOS_WF_PRE_JUMP')
+    lan.ip6t('nat','-A','UBIOS_PREROUTING_JUMP','-j','UBIOS_WF_PRE_JUMP')
+    for proto in lan.PROTOS:
+        lan.ip6t('nat','-A','UBIOS_WF_PRE_JUMP','-p',proto,'--dport','53',
+                 '-m','addrtype','--dst-type','LOCAL','-m','mark','--mark','0x2060000/0x3ffe0000',
+                 '-j','REDIRECT','--to-ports','20201')
     native=[]
     for kind in (socket.SOCK_DGRAM,socket.SOCK_STREAM):
         sock=stack.enter_context(socket.socket(socket.AF_INET6,kind))
@@ -124,6 +132,14 @@ def check_quota(fixture,ns):
 def check_order(fixture,ns):
     if not fixture:return
     before=tables()
+    mark=['-i','br8','-d',GW+'/128','-j','MARK','--set-xmark','0x2080000/0x3ffe0000']
+    lan.ip6t('mangle','-A','PREROUTING',*mark)
+    try:
+        check(fixture,ns,'native',source_port=53537)
+    finally:
+        lan.ip6t('mangle','-D','PREROUTING',*mark)
+    check(fixture,ns,'filtered',source_port=53538)
+    print('IPv6 DNS · marked traffic stayed native, unmarked traffic filtered')
     lan.ip6t('nat','-I','PREROUTING','2','-j','RETURN')
     try:
         try:

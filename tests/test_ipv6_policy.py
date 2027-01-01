@@ -480,6 +480,72 @@ class IPv6Policy(unittest.TestCase):
         self.assertEqual(len(self.fw.targets),4)
         self.assertTrue(all(t=='nat' and c=='PREROUTING' and 'br5' in r for t,_,c,r in self.fw.changes))
 
+    def marked_wan(self):
+        table=self.fw.rules['nat']
+        table['UBIOS_PREROUTING_JUMP']=[['-j','UBIOS_WF_PRE_JUMP']]
+        native=table['UBIOS_WF_PRE_JUMP']=[]
+        for proto in lan.PROTOS:
+            for value,port in [('0x2060000','20201'),('0x2080000','20202')]:
+                native.append(['-p',proto,'-m',proto,'--dport','53','-m','addrtype','--dst-type','LOCAL',
+                               '-m','mark','--mark',value+'/0x3ffe0000','-j','REDIRECT','--to-ports',port])
+        self.fw.rules['filter'][LAN]=[
+            ('-p udp -m set --match-set UBIOS_mdns_ports_name src '
+             '-m set --match-set UBIOS_mdns_addresses_name dst '
+             '-m set --match-set UBIOS_mdns_ports_name dst -j ACCEPT').split(),
+            ['-m','state','--state','NEW','-j','NFLOG','--nflog-group','1'],['-j','ACCEPT']]
+        return native
+
+    def test_marked_wan_dns_excludes_routing_marks_and_rechecks_after_reload(self):
+        native=self.marked_wan()
+        before=json.dumps(self.fw.rules)
+        records=[record()]
+        def check(**kw):return lan.ipv6_check(self.rows,records,PORT,**kw)
+        report=lan.ipv6_inventory(self.rows,[],PORT)
+        self.assertEqual(report['networks'][0]['reason'],'ready')
+        self.assertFalse(self.fw.changes)
+        lan.ipv6_start(records,PORT)
+        self.fw.listen('::1')
+        self.fw.listen(ADDRESS)
+        check(apply=True)
+        self.assertEqual(len(self.fw.targets),2)
+        for rule in self.fw.targets:
+            i=rule.index('--mark')
+            self.assertEqual(rule[i-2:i+2],['-m','mark','--mark','0x0/0x3ffe0000'])
+            for wan in native:
+                value,mask=wan[wan.index('--mark')+1].split('/')
+                self.assertNotEqual(int(value,16)&int(mask,16),0)
+        check(apply=False)
+        previous=check(apply=True)
+        native.append(['-p','udp','--dport','53','-j','REDIRECT','--to-ports','8053'])
+        with self.assertRaisesRegex(ValueError,'UniFi already handles'):
+            check(apply=True,previous=previous)
+        native.pop()
+        lan.ipv6_cleanup(records,PORT,guards=True)
+        self.assertEqual(json.dumps(self.fw.rules),before)
+
+    def test_marked_wan_rejects_uncertain_or_unmarked_redirects(self):
+        native=self.marked_wan()
+        text=' '.join(native[0])
+        mark='0x2060000/0x3ffe0000'
+        for changed in [text.replace(mark,v) for v in ('0x0/0x3ffe0000','0x2060000','0x2060000/0x0',
+                         '0x2060000/0xffffffff','0x80000000/0x3ffe0000','bad')]+[
+                         text.replace('--mark','! --mark'),text.replace('-j','-g'),
+                         text.replace('REDIRECT','DNAT'),text.replace('20201','70000'),
+                         text.replace('--dst-type LOCAL','--dst-type UNICAST')]:
+            with self.subTest(rule=changed):
+                native[0]=changed.split()
+                report=lan.ipv6_inventory(self.rows,[],PORT)
+                self.assertEqual(report['networks'][0]['reason'],'conflict')
+        self.assertFalse(self.fw.changes)
+
+    def test_mdns_never_grants_dns_or_hides_a_later_deny(self):
+        self.marked_wan()
+        policy=self.fw.rules['filter'][LAN]
+        for last in ([],[['-j','DROP'],['-j','ACCEPT']],[['-j','UNKNOWN'],['-j','ACCEPT']]):
+            policy[2:]=last
+            self.assertEqual(lan.ipv6_inventory(self.rows,[],PORT)['networks'][0]['reason'],'policy')
+        self.assertFalse(self.fw.changes)
+
     def test_native_dns_match_respects_interface_protocol_address_port_and_negation(self):
         jump='UBIOS_PREROUTING_JUMP'
         table=self.fw.rules['nat']

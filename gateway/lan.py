@@ -1296,7 +1296,26 @@ def ipv6_conflict(address,port,listeners,managed):
                endpoint.rsplit(':',1)[0].split('%',1)[0] in wildcard for proto,endpoint in listeners)
 
 
-def ipv6_nat_paths(listing):
+WAN_ROUTE_MASK='0x3ffe0000'
+WAN_REDIRECT=object()
+
+
+def wan_dns_redirect(chain,conditions,target,tail):
+    """Network's local DNS REDIRECT is disjoint from a zero routing mark."""
+    if (chain!='UBIOS_WF_PRE_JUMP' or target!='REDIRECT' or len(tail)!=2 or
+            tail[0]!='--to-ports' or not re.fullmatch(r'[0-9]{1,5}',tail[1]) or
+            not 1<=int(tail[1])<=65535 or len(conditions)!=14):
+        return False
+    proto=conditions[1]
+    if proto not in PROTOS or conditions[:-1]!=[
+            '-p',proto,'-m',proto,'--dport','53','-m','addrtype','--dst-type','LOCAL',
+            '-m','mark','--mark']:return False
+    value,_,mask=conditions[-1].partition('/')
+    return bool(mask==WAN_ROUTE_MASK and re.fullmatch(r'0x[0-9a-f]{1,8}',value)
+                and int(value,16) and int(value,16)&~int(mask,16)==0)
+
+
+def ipv6_nat_paths(listing,*,guard_wan=False):
     """Index native jumps from the same NAT snapshot used to validate our rules."""
     paths={}
     if '-A UBIOS_PREROUTING_JUMP ' not in listing:return paths
@@ -1310,7 +1329,12 @@ def ipv6_nat_paths(listing):
             if field=='--comment':
                 next(fields,None)
             elif field in ('-j','-g'):
-                paths.setdefault(chain,[]).append((conditions,next(fields,''),field=='-g'))
+                target=next(fields,'')
+                if guard_wan and field=='-j' and wan_dns_redirect(chain,conditions,target,list(fields)):
+                    # UniFi's jump is checked first in PREROUTING. Keep this
+                    # exception paired with a kernel match on our own rule.
+                    target=WAN_REDIRECT
+                paths.setdefault(chain,[]).append((conditions,target,field=='-g'))
                 break
             else:
                 conditions.append(field)
@@ -1435,15 +1459,33 @@ def ipv6_path(dev,entries):
     return zone(dev,hooks)
 
 
+def mdns_before_accept(rules):
+    """The built-in mDNS permit cannot change a subsequent unconditional allow.
+
+    Never infer a port or address from a set name. Any intervening verdict
+    makes the exception unsafe, even if it looks unrelated to mDNS.
+    """
+    mdns=['-p','udp','-m','set','--match-set','UBIOS_mdns_ports_name','src',
+          '-m','set','--match-set','UBIOS_mdns_addresses_name','dst',
+          '-m','set','--match-set','UBIOS_mdns_ports_name','dst','-j','ACCEPT']
+    if not rules or rules[0]!=mdns:return False
+    for rule in rules[1:]:
+        if rule==['-j','ACCEPT']:return True
+        if '-j' not in rule or rule[rule.index('-j')+1:][:1] not in (['LOG'],['NFLOG']):return False
+    return False
+
+
 def ipv6_policy(row,entries,address,port):
     dev,chain=row['dev'],row['zone']
     require(chain!='UBIOS_GUEST_LOCAL_USER' and
             ipv6_path(dev,entries)==chain,'Unsupported IPv6 zone')
     # Never install an ACCEPT rule on the translated port. A DNS-only grant
     # on 53 is not enough. Reject custom policies we cannot safely interpret.
-    for rule in rules('filter',chain,entries):
+    policy=rules('filter',chain,entries)
+    for i,rule in enumerate(policy):
         if rule==['-j','ACCEPT']:
             return
+        if rule[-2:]==['-j','ACCEPT'] and mdns_before_accept(policy[i:]):return
         if 'DROP' in rule or 'REJECT' in rule:
             addr=ip.IPv6Interface(address)
             scope=(dev,addr.network,addr.ip,addr.ip,port)
@@ -1478,6 +1520,19 @@ def ipv6_rules(records,port):
                               '-m','comment','--comment',tag,'-j','DNAT','--to-destination',
                               f'[{gw}]:{port}'))
     return guards,redirects
+
+
+def ipv6_unmarked(rule):
+    pos=rule.index('--comment')-1
+    return (*rule[:pos],'-m','mark','--mark','0x0/'+WAN_ROUTE_MASK,*rule[pos:])
+
+
+def ipv6_nat_plan(listing,targets):
+    """Only share routing marks when the actual installed rules exclude them."""
+    paths=ipv6_nat_paths(listing,guard_wan=True)
+    if any(target is WAN_REDIRECT for _,target,_ in paths.get('UBIOS_WF_PRE_JUMP',())):
+        targets=[ipv6_unmarked(rule) for rule in targets]
+    return paths,targets,ipv6_redirects(listing,targets)
 
 
 def ipv6_spare(rule):
@@ -1568,7 +1623,7 @@ def ipv6_cleanup(records,port,guards=False,*,retry=None):
     """Always detach the redirects first. Remove guards only after AdGuard stops."""
     drops,targets=ipv6_rules(records,port)
     failures=[]
-    for rule in targets:
+    for rule in targets+[ipv6_unmarked(r) for r in targets]:
         try:ipv6_delete(rule)
         except V6_FAILURES as e:failures.append(e)
     for r in records:
@@ -1708,8 +1763,7 @@ def ipv6_inventory(rows,records,port,*,reselect=False,preview=False):
                     entries=ipv6_filter(ip6t('filter','-S'))
                     targets=ipv6_rules(records,port)[1] if records else []
                     nat=ip6t('nat','-S')
-                    ipv6_redirects(nat,targets)
-                    paths=ipv6_nat_paths(nat)
+                    paths,_,_=ipv6_nat_plan(nat,targets)
                     shared=True
                 if not shared:
                     reason='unavailable'
@@ -1817,8 +1871,7 @@ def ipv6_check(rows,records,port,*,apply,previous=None,live=None,cold=False,repo
     if cached:
         _,targets=ipv6_rules(records,port)
         entries=ipv6_filter(filtering)
-    existing=ipv6_redirects(nat,targets)
-    paths=ipv6_nat_paths(nat)
+    paths,targets,existing=ipv6_nat_plan(nat,targets)
     locations=lan_inventory(live)
     for r in records:
         dev=r['dev']
