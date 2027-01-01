@@ -1523,7 +1523,7 @@ def ipv6_rules(records,port):
 
 
 def ipv6_unmarked(rule):
-    pos=rule.index('--comment')-1
+    pos=rule.index('--comment')-2  # Insert before the complete -m comment match.
     return (*rule[:pos],'-m','mark','--mark','0x0/'+WAN_ROUTE_MASK,*rule[pos:])
 
 

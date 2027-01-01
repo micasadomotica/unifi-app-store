@@ -510,7 +510,8 @@ class IPv6Policy(unittest.TestCase):
         self.assertEqual(len(self.fw.targets),2)
         for rule in self.fw.targets:
             i=rule.index('--mark')
-            self.assertEqual(rule[i-2:i+2],['-m','mark','--mark','0x0/0x3ffe0000'])
+            self.assertEqual(rule[i-4:i+5],['--dport','53','-m','mark','--mark','0x0/0x3ffe0000',
+                                           '-m','comment','--comment'])
             for wan in native:
                 value,mask=wan[wan.index('--mark')+1].split('/')
                 self.assertNotEqual(int(value,16)&int(mask,16),0)
