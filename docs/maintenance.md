@@ -59,6 +59,8 @@ On an Internal LAN, the IPv4 check can recognize a UniFi source network group be
 
 On gateways with supported per-WAN IPv6 DNS redirects, UniFi retains priority for traffic with a WAN routing mark. AdGuard filters only queries without those routing bits. Test from each routing policy in use. A successful check on an ordinary client does not guarantee filtering on a policy-routed client.
 
+The IPv6 check also inspects the TOR and Tailscale input chains when they precede the UniFi zone. The supported TOR rules use IP addresses for the block and both exceptions. The Tailscale permits must be unrelated to both DNS ports on the selected LAN. If the checks fail, leave the firewall in place and review IPv6 DNS in AdGuard Home.
+
 The gateway menu shows the network, interface, firewall zone and DHCP name when available. Networks named **Device Guard** start unchecked during setup. A name never grants access. The editor keeps your selections and hides unused networks that UniFi no longer lists.
 
 Keep the selection unchanged to [check DHCP](installation.md#check-dns-before-changing-dhcp) without applying changes. Manage [Tailscale DNS](tailscale.md#dns) separately.
